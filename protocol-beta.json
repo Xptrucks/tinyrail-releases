@@ -56,7 +56,7 @@
     "FAULTS": {
       "suffix": "13",
       "props": "RN",
-      "size": 5,
+      "size": 7,
       "min_size": 2
     },
     "CMD": {
@@ -263,6 +263,12 @@
         "direction": "board_to_client",
         "note": "réponse à une commande, chiffrée comme le reste ; non retenue, elle ne vaut que pour la commande qui l'a provoquée"
       },
+      "epoch": {
+        "from": null,
+        "retain": false,
+        "direction": "board_to_client",
+        "note": "R1 : réponse chiffrée v2 à un défi de req, [défi 16 | époque 16] ; une annonce retenue n'est jamais crue"
+      },
       "req": {
         "from": null,
         "retain": false,
@@ -310,6 +316,27 @@
       "version": 1,
       "aad": "le nom du topic, sans le préfixe",
       "overhead": 29
+    },
+    "replay": {
+      "_comment": [
+        "R1 : enveloppe v2 des sujets cmd, resp et epoch. Une carte TinyRail accepte",
+        "une commande v1 tant qu'elle n'a jamais accepté de v2 sous sa clé d'appairage ;",
+        "la première v2 acceptée ferme la v1 pour de bon, et toute v1 est alors refusée",
+        "avant le dispatcheur (D-229). L'app n'émet du v1 que vers une carte CONNUE",
+        "ancienne (version lue en Bluetooth, publiée avant ce contrat) ou vers le relais",
+        "SAV ; une carte inconnue doit prouver la v2. Source : packages/mqtt_rejeu_pure.h ;",
+        "vecteurs connus : tools/mqtt/vecteurs-rejeu.txt."
+      ],
+      "version": 2,
+      "aad": "type, 0x00, nom de la carte, 0x00, 0x02",
+      "challenge": "req : [0x02 | défi 16 o], en clair ; l'ancienne carte ignore ce contenu",
+      "epoch_plaintext": ["challenge_16", "epoch_16"],
+      "cmd_plaintext": ["epoch_16", "emitter_8", "counter_u32_le", "gatt_frame"],
+      "resp_plaintext": ["epoch_16", "emitter_8", "counter_u32_le", "gatt_frame"],
+      "max_emitters": 8,
+      "max_pending_challenges": 4,
+      "challenge_rate": {"burst": 4, "refill_ms": 1000},
+      "refusal_statuses": ["STALE_SESSION", "REPLAYED", "SESSION_ROTATED", "SESSION_UNAVAILABLE"]
     },
     "publish_when": [
       "connexion",
@@ -376,7 +403,8 @@
       "INST_CHUNK",
       "INST_COMMIT",
       "INST_CLEAR",
-      "LOCK_LABEL"
+      "LOCK_LABEL",
+      "GET_API_KEY"
     ],
     "_open_opcodes_comment": [
       "⚠️ CETTE LISTE N'EST PAS LA RÈGLE, C'EST SA PREUVE. La règle reste la liste",
@@ -437,7 +465,13 @@
       "SET_TIME",
       "LOCK_INFO",
       "LOCK_SET",
-      "LOCK_OPEN"
+      "LOCK_OPEN",
+      "LEVEL_GET",
+      "LEVEL_TARE",
+      "LEVEL_GET_CFG",
+      "LEVEL_SET_CFG",
+      "LEVEL_WATCH",
+      "LEVEL_DIAG"
     ]
   },
   "opcodes": {
@@ -509,10 +543,17 @@
     "INST_COMMIT": 124,
     "INST_READ": 125,
     "INST_CLEAR": 126,
+    "GET_API_KEY": 127,
     "LOCK_INFO": 128,
     "LOCK_SET": 129,
     "LOCK_OPEN": 130,
-    "LOCK_LABEL": 131
+    "LOCK_LABEL": 131,
+    "LEVEL_GET": 132,
+    "LEVEL_TARE": 133,
+    "LEVEL_GET_CFG": 134,
+    "LEVEL_SET_CFG": 135,
+    "LEVEL_WATCH": 136,
+    "LEVEL_DIAG": 137
   },
   "_opcodes_not_dispatched": [
     "NOP"
@@ -529,7 +570,11 @@
     "LOCKED": 8,
     "CUTOFF": 9,
     "INSTALL_LOCKED": 10,
-    "LOCK_WAIT": 11
+    "LOCK_WAIT": 11,
+    "STALE_SESSION": 12,
+    "REPLAYED": 13,
+    "SESSION_ROTATED": 14,
+    "SESSION_UNAVAILABLE": 15
   },
   "_output_kinds_comment": [
     "L'index EST la valeur du protocole ET celle rangée en NVS : un décalage",
@@ -1056,6 +1101,7 @@
       "GET_DIAG",
       "INST_INFO",
       "INST_READ",
+      "GET_API_KEY",
       "SET_CHANNEL",
       "SET_ALL",
       "SET_DIM",
@@ -1066,7 +1112,47 @@
       "LOCK_INFO",
       "LOCK_SET",
       "LOCK_OPEN",
-      "LOCK_LABEL"
+      "LOCK_LABEL",
+      "LEVEL_GET",
+      "LEVEL_TARE",
+      "LEVEL_GET_CFG",
+      "LEVEL_WATCH",
+      "LEVEL_DIAG"
     ]
-  }
+  },
+  "_api_key_comment": "#75. GET_API_KEY (0x7F), index 0 or 1 -> [16 bytes]: low or high half of the 32-byte Noise key of the native ESPHome API IN FORCE on this board (drawn by the board at boot, NVS namespace api_cle, erased by FACTORY_RESET). Authenticated BLE only: absent from allowed_before_auth, in mqtt.denied_opcodes. Allowed when locked (a read, like GET_KEY and GET_MQTT). BUSY when no key is in force, BAD_INDEX above 1. Home Assistant takes it base64-encoded (32 bytes).",
+  "_pre_auth_comment": "Before authentication the board refuses (UNAUTHORIZED) every opcode absent from allowed_before_auth, unknown opcodes included: an ALLOW list, held by packages/ble_pre_auth_pure.h and called before the dispatcher switch. GET_KEY and PAIR_LABEL keep their own guard (pairing mode, label code).",
+  "pre_auth": {
+    "allowed_before_auth": [
+      "GET_KEY",
+      "PAIR_LABEL",
+      "GET_MAC_SUFFIX",
+      "GET_INFO"
+    ]
+  },
+  "_level_comment": [
+    "Niveau du véhicule (D-225), Rev 0.3. LEVEL_GET → [état u8 (0 absent, 1 sans",
+    "tare, 2 prêt, 3 tarée mais sens avant à apprendre en roulant), tangage i16, roulis",
+    "i16, moy. tangage i16, moy. roulis i16, surveillance u8 (0 off, 1 armée, 2 a bougé),",
+    "seuil u8, inclinaison totale i16, apprentissage u8 (0 à 100)], angles en centièmes",
+    "de degré, -32768 inconnu ; tangage > 0 avant haut, roulis > 0 gauche haute.",
+    "LEVEL_GET_CFG → [sens appris u8, x_avant, x_arrière, y_gauche, y_droite i16 en cm",
+    "signés depuis la carte, x vers l'avant, y vers la gauche]. LEVEL_SET_CFG [action u8 : 0 rien, 1 oublier",
+    "le sens, 2 sens visé au téléphone ; mêmes distances ; si 2, angle i16 en centièmes de degré, positif vers la gauche, entre la visée de la façade et celle de l'avant]. LEVEL_WATCH [seuil u8 en dixièmes de degré,",
+    "0 désarme]. FAULTS octet 1 bit 2 : a bougé.",
+    "LEVEL_GET_CFG porte en dernier octet la pose (0 debout : viser la façade ; 1 à plat : viser",
+    "le bord du haut, celui qui est en haut carte fixée debout ; 2 inconnue).",
+    "Après la pose, LEVEL_GET_CFG rend 13 octets pour la sauvegarde : [tare u8, verticale x/y/z",
+    "i16 en mg, avant x/y/z i16 en dix-millièmes, 0 si le sens n'est pas appris]. LEVEL_SET_CFG",
+    "action 3 (restaurer) : les distances, puis ces 13 octets.",
+    "LEVEL_DIAG → [bruit u16, incertitude du sens u16, écart à la visée i16, dernière correction i16 (c°),",
+    "âge de la correction u32 s, départs u16, freinages u16, votes écartés u16, votes u16, écart moyen",
+    "u16 c°, résultante u16 ×100] ; 0xFFFF, -32768, 0xFFFFFFFF : inconnu. Lecture seule, carte verrouillée comprise."
+  ],
+  "_output_feedback_comment": [
+    "FAULTS octets 5 et 6 (D-226, Rev 0.3 ; 0 sur une Rev 0.2) : bitmap des sorties",
+    "allumées SANS TENSION sur la borne (fusible piloté grillé ou absent, ou voie non",
+    "alimentée), puis des sorties sous tension SANS COMMANDE (fusible posé dans",
+    "l'emplacement direct, la sortie n'est plus pilotée). Confirmés sur 2 s."
+  ]
 }
